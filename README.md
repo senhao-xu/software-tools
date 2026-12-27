@@ -112,24 +112,37 @@ removed when explicitly selected.
 
 `java`, `maven` and `go` install from `.tar.gz` archives, individually or together,
 without invoking apt. `xsh` checks each download against its SHA-256 digest
-before extracting it. Repeated installs reuse matching installations.
-If key files are not root-owned or are writable by group or others, the
-installer stops and leaves the directory intact.
+before extracting it.
 
-| Name | Version and requirements | Install directory |
+| Name | Version and requirements | Default directory |
 |---|---|---|
 | `java` | Oracle JDK 8u511 from [senhao-xu/software-tools](https://github.com/senhao-xu/software-tools/releases/tag/jdk-linux) (linux/amd64 only) | `/usr/lib/java/jdk1.8.0_511` |
 | `maven` | Apache Maven 3.9.16 (requires Java 8 or later) | `/opt/apache-maven-3.9.16` |
 | `go` | [Official Go 1.27.5 archive](https://go.dev/dl/) (linux/amd64 and linux/arm64) | `/opt/go` |
 
-**Go** — If `xsh` recognizes an older Go installation at `/opt/go`, it verifies
-the new archive before moving the existing directory to `/opt/go.backup-*`
-and installing the new version. It refuses to downgrade Go or overwrite
-unrecognized directories.
+**Existing installations** — `xsh` checks `PATH`, `JAVA_HOME`, `GOROOT`,
+`MAVEN_HOME`, `M2_HOME`, common locations and dpkg records. It reads version
+metadata without running the programs it finds. By default, a matching version
+is skipped and the environment stays unchanged. For other or unknown versions,
+`xsh` collects all choices before writing any files.
 
-At login, the Go profile sets `GOROOT=/opt/go` and `GOPATH=$HOME/go` for each
-user and prepends `$GOROOT/bin` and `$GOPATH/bin` to `PATH`. To activate Go in
-the current shell and check the version, run the following commands.
+| Choice | Action |
+|---|---|
+| 1 (default) | Skip this tool. |
+| 2 | Install alongside the existing version without writing a profile. |
+| 3 | Install alongside it and set the login default via `/etc/profile.d/xsh-*.sh`. |
+| 4 | Cancel the entire batch, including apt packages. |
+
+Choices 2 and 3 use the default directory if available. Otherwise Go uses
+`/opt/go-1.27.5` and Java or Maven appends `-xsh` to its default directory.
+Only `--force` can replace an installation identified as the requested tool
+in its default directory. After verifying the new archive, `xsh` moves the
+old directory to `<original-directory>.backup-*` and activates the replacement.
+It leaves external installations and custom shell settings intact.
+
+**Go** — When enabled, the login profile sets `GOROOT` to the installation
+directory and `GOPATH=$HOME/go` for each user. It prepends `$GOROOT/bin` and
+`$GOPATH/bin` to `PATH`. To load the profile in the current shell, run
 
 ```bash
 . /etc/profile.d/xsh-go.sh
@@ -137,13 +150,11 @@ go version
 ```
 
 **Java and Maven** — If Java is missing, run `sudo xsh install java maven`.
-Installing `maven` alone uses an existing Java runtime. For either tool,
-`xsh` stops if the install directory contains a different version. When
+Installing `maven` alone uses an existing Java runtime. When
 extracting the JDK manually, use `tar --no-same-owner` to ignore archived owners.
 
-The system profile scripts set `JAVA_HOME`, `MAVEN_HOME` and `PATH` at login.
-To use both tools in the current shell, run the following commands. If you
-installed just one tool, load only its script.
+When enabled, the profiles set `JAVA_HOME`, `MAVEN_HOME` and `PATH` at login.
+To apply them in the current shell, load only the scripts you enabled.
 
 ```bash
 . /etc/profile.d/xsh-java.sh
@@ -163,7 +174,8 @@ Other package names pass through unchanged to the combined `apt-get install -y` 
 | Flag           | Default | Description                            |
 |----------------|---------|----------------------------------------|
 | `--no-update`  | `false` | Skip the initial `apt-get update`      |
-| `-y`, `--yes`  | `false` | Skip the install confirmation prompt   |
+| `-y`, `--yes`  | `false` | Skip prompts and keep detected installations unless `--force` is set |
+| `--force` | `false` | Install and activate the requested archives even if already detected. Does not affect apt packages. |
 
 ## Troubleshooting
 

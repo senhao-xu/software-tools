@@ -3,7 +3,7 @@ package cli
 import (
 	"bufio"
 	"fmt"
-	"os"
+	"io"
 	"slices"
 	"strings"
 
@@ -41,6 +41,7 @@ var installReserved = map[string]string{
 type InstallOptions struct {
 	NoUpdate bool
 	Yes      bool
+	Force    bool
 }
 
 // NewInstallCmd builds the archive and apt installer.
@@ -58,7 +59,12 @@ Aliases:
   python -> python3, python3-pip, python-is-python3
   nodejs -> nodejs (via the NodeSource 24.x repo)
   java   -> Oracle JDK 8u511 (linux/amd64)
-  maven  -> Apache Maven 3.9.16 (requires Java 8+, or install java together)
+  maven  -> Apache Maven ` + archiveinstall.MavenVersion + ` (requires Java 8+, or install java together)
+
+Existing archive installations are detected before changes. Matching versions
+are skipped. For other versions, choose whether to skip, install alongside,
+set the new version as the login default, or cancel the entire batch.
+Use --force to back up and replace a recognized target directory.
 
 Unknown names pass through verbatim to apt-get install. Reserved names are
 handled by their own subcommands: "docker" by "xsh docker" and "k8s" by
@@ -72,27 +78,14 @@ handled by their own subcommands: "docker" by "xsh docker" and "k8s" by
 			if err != nil {
 				return err
 			}
-			var labels []string
-			for _, tool := range plan.archives {
-				labels = append(labels, tool.Label)
+			actions, ok := selectInstalls(cmd.InOrStdin(), cmd.ErrOrStderr(), plan, *opts, archiveinstall.Tool.Detect)
+			if !ok {
+				log.Info("cancelled by user")
+				return nil
 			}
-			labels = append(labels, plan.packages...)
-			log.Info("install: resolved packages: %s", strings.Join(labels, ", "))
-
-			if !opts.Yes {
-				cont, err := confirmInstall(labels)
-				if err != nil {
-					return err
-				}
-				if !cont {
-					log.Info("cancelled by user")
-					return nil
-				}
-			}
-
-			for _, tool := range plan.archives {
-				if err := tool.Install(); err != nil {
-					return fmt.Errorf("install %s: %w", tool.Name, err)
+			for _, action := range actions {
+				if err := action.tool.Install(action.mode); err != nil {
+					return fmt.Errorf("install %s: %w", action.tool.Name, err)
 				}
 			}
 			if len(plan.packages) == 0 {
@@ -146,7 +139,8 @@ handled by their own subcommands: "docker" by "xsh docker" and "k8s" by
 
 	f := cmd.Flags()
 	f.BoolVar(&opts.NoUpdate, "no-update", false, "skip the apt-get update step")
-	f.BoolVarP(&opts.Yes, "yes", "y", false, "skip the install confirmation prompt")
+	f.BoolVarP(&opts.Yes, "yes", "y", false, "skip prompts and keep existing archive installations unless --force is set")
+	f.BoolVar(&opts.Force, "force", false, "install requested archives as defaults and back up recognized target directories before replacing them")
 
 	return cmd
 }
@@ -228,28 +222,94 @@ func ensureInstallHooksDeps() error {
 	return nil
 }
 
-// confirmInstall lists the resolved packages once and prompts [Y/n]. EOF or
-// invalid input defaults to cancel, mirroring detect.Confirm conventions.
-func confirmInstall(pkgs []string) (bool, error) {
-	fmt.Fprintf(os.Stderr, "The following packages will be installed:\n  %s\n", strings.Join(pkgs, " "))
+type archiveAction struct {
+	tool archiveinstall.Tool
+	mode archiveinstall.Mode
+}
 
-	reader := bufio.NewReader(os.Stdin)
+// Resolve every conflict before the first download or apt command. A single
+// reader preserves buffered answers across prompts, including piped input.
+func selectInstalls(in io.Reader, out io.Writer, plan installPlan, opts InstallOptions,
+	detect func(archiveinstall.Tool) []archiveinstall.Installation) ([]archiveAction, bool) {
+	reader := bufio.NewReader(in)
+	var actions []archiveAction
+	var labels []string
+	for _, tool := range plan.archives {
+		found := detect(tool)
+		match := false
+		for _, item := range found {
+			fmt.Fprintf(out, "Detected %s version %s at %s (%s)\n", tool.Name, strings.TrimPrefix(item.Version, "go"), item.Path, item.Source)
+			match = match || item.Matches
+		}
+		mode := archiveinstall.Default
+		switch {
+		case opts.Force:
+			mode = archiveinstall.Force
+			labels = append(labels, tool.Label+" (force, back up existing target)")
+		case len(found) == 0:
+			labels = append(labels, tool.Label)
+		case match || opts.Yes:
+			fmt.Fprintf(out, "Keeping existing %s installation, skipping %s\n", tool.Name, tool.Label)
+			continue
+		default:
+			switch chooseArchive(reader, out, tool.Label) {
+			case "1":
+				continue
+			case "2":
+				mode = archiveinstall.Alongside
+			case "3":
+				mode = archiveinstall.Activate
+			default:
+				return nil, false
+			}
+		}
+		actions = append(actions, archiveAction{tool, mode})
+	}
+	labels = append(labels, plan.packages...)
+	if len(labels) > 0 && !opts.Yes && !confirmInstall(reader, out, labels) {
+		return nil, false
+	}
+	return actions, true
+}
+
+func chooseArchive(reader *bufio.Reader, out io.Writer, label string) string {
+	fmt.Fprintf(out, "Target: %s\n", label)
+	fmt.Fprintln(out, "  1. Skip and keep the existing version")
+	fmt.Fprintln(out, "  2. Install alongside without changing the login profile")
+	fmt.Fprintln(out, "  3. Install alongside and make it the login default")
+	fmt.Fprintln(out, "  4. Cancel the entire installation")
 	for attempt := 0; attempt < 3; attempt++ {
-		fmt.Fprint(os.Stderr, "Install? [Y/n]: ")
+		fmt.Fprint(out, "Choose [1]: ")
 		line, err := reader.ReadString('\n')
 		if err != nil {
-			// EOF / closed stdin: default to cancel.
-			log.Warn("no input available (non-interactive?); use -y to skip the prompt")
-			return false, nil
+			return "4"
+		}
+		switch choice := strings.TrimSpace(line); choice {
+		case "":
+			return "1"
+		case "1", "2", "3", "4":
+			return choice
+		}
+		fmt.Fprintln(out, "Please enter 1, 2, 3 or 4.")
+	}
+	return "4"
+}
+
+func confirmInstall(reader *bufio.Reader, out io.Writer, pkgs []string) bool {
+	fmt.Fprintf(out, "The following packages will be installed:\n  %s\n", strings.Join(pkgs, ", "))
+	for attempt := 0; attempt < 3; attempt++ {
+		fmt.Fprint(out, "Install? [Y/n]: ")
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return false
 		}
 		switch strings.ToLower(strings.TrimSpace(line)) {
 		case "", "y", "yes":
-			return true, nil
+			return true
 		case "n", "no":
-			return false, nil
+			return false
 		}
-		fmt.Fprintln(os.Stderr, "  please answer Y (yes) or n (no)")
+		fmt.Fprintln(out, "  please answer Y (yes) or n (no)")
 	}
-	log.Warn("no valid answer after 3 attempts, defaulting to cancel")
-	return false, nil
+	return false
 }

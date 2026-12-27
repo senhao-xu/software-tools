@@ -3,9 +3,7 @@ package archiveinstall
 
 import (
 	"crypto/sha256"
-	"errors"
 	"fmt"
-	"go/version"
 	"io"
 	"os"
 	"os/exec"
@@ -24,21 +22,25 @@ type Tool struct {
 	home, variable string
 }
 
+const (
+	JavaVersion  = "1.8.0_511"
+	MavenVersion = "3.9.16"
+	GoVersion    = "1.27.5"
+)
+
 var Java = Tool{
 	Name: "java", Label: "Oracle JDK 8u511 (linux/amd64)",
 	url:    "https://github.com/senhao-xu/software-tools/releases/download/jdk-linux/jdk-8u511-linux-x64.tar.gz",
 	digest: "d3e550d728e88a3a99b88c15bb14162eefa4db5758234a78efff317ecd47757b",
-	home:   "/usr/lib/java/jdk1.8.0_511", variable: "JAVA_HOME",
+	home:   "/usr/lib/java/jdk" + JavaVersion, variable: "JAVA_HOME",
 }
 
 var Maven = Tool{
-	Name: "maven", Label: "Apache Maven 3.9.16",
+	Name: "maven", Label: "Apache Maven " + MavenVersion,
 	url:    "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.tar.gz",
 	digest: "80ffca22aed9e8b9713a232f3394fd81d7f20322df75efdb2b047dbd3e3a23bb",
-	home:   "/opt/apache-maven-3.9.16", variable: "MAVEN_HOME",
+	home:   "/opt/apache-maven-" + MavenVersion, variable: "MAVEN_HOME",
 }
-
-const GoVersion = "1.27.5"
 
 var Go = goTool(runtime.GOARCH)
 
@@ -55,30 +57,65 @@ func goTool(arch string) Tool {
 	}
 }
 
-var errOlderGo = errors.New("older Go toolchain")
+type Mode int
 
-func (t Tool) Install() error {
-	return t.install("/", xexec.Download)
+const (
+	Default   Mode = iota // fresh install, never replace an existing version
+	Alongside             // leave the login profile unchanged
+	Activate              // select a parallel installation in the login profile
+	Force                 // back up and replace only a recognized default directory
+)
+
+func (t Tool) Install(mode Mode) error {
+	return t.install("/", xexec.Download, mode)
 }
 
-func (t Tool) install(root string, download func(string, string) error) error {
+func (t Tool) parallelHome() string {
+	if t.Name == Go.Name {
+		return t.home + "-" + GoVersion
+	}
+	return t.home + "-xsh"
+}
+
+func (t Tool) install(root string, download func(string, string) error, mode Mode) error {
 	if t.Name == Java.Name && (runtime.GOOS != "linux" || runtime.GOARCH != "amd64") {
 		return fmt.Errorf("%s requires linux/amd64, got %s/%s", t.Label, runtime.GOOS, runtime.GOARCH)
 	}
 	if t.Name == Go.Name && (runtime.GOOS != "linux" || t.digest == "") {
 		return fmt.Errorf("%s requires linux/amd64 or linux/arm64, got %s/%s", t.Label, runtime.GOOS, runtime.GOARCH)
 	}
-	home := filepath.Join(root, t.home)
-	profile := filepath.Join(root, "etc/profile.d/xsh-"+t.Name+".sh")
 	if t.Name == Maven.Name && !hasJava(root) {
 		return fmt.Errorf("Maven requires Java 8+. Install both with 'xsh install java maven'")
 	}
-	content := profileContent(t.variable, home)
-	exists, err := checkProfile(profile, content)
-	if err != nil {
-		return err
+	primary := filepath.Join(root, t.home)
+	parallel := filepath.Join(root, t.parallelHome())
+	home := primary
+	if mode == Alongside || mode == Activate {
+		if _, err := os.Lstat(primary); err == nil {
+			home = parallel
+		} else if !os.IsNotExist(err) {
+			return err
+		}
 	}
 
+	profile := filepath.Join(root, "etc/profile.d/xsh-"+t.Name+".sh")
+	content := profileContent(t.variable, home)
+	var exists, replaceProfile bool
+	if mode != Alongside {
+		var previous string
+		if mode == Activate || mode == Force {
+			other := parallel
+			if home == parallel {
+				other = primary
+			}
+			previous = profileContent(t.variable, other)
+		}
+		var err error
+		exists, replaceProfile, err = checkProfile(profile, content, previous)
+		if err != nil {
+			return err
+		}
+	}
 	info, err := os.Lstat(home)
 	switch {
 	case os.IsNotExist(err):
@@ -89,22 +126,27 @@ func (t Tool) install(root string, download func(string, string) error) error {
 		return err
 	case !info.IsDir():
 		return fmt.Errorf("refusing to replace %s", home)
-	default:
-		err := t.verify(home)
-		switch {
-		case errors.Is(err, errOlderGo):
-			if err := t.unpack(home, download, true); err != nil {
-				return err
-			}
-		case err != nil:
-			return fmt.Errorf("leaving existing directory %s unchanged: %w", home, err)
-		default:
-			log.Info("%s already installed at %s", t.Label, home)
+	case mode == Force:
+		bin, err := os.Lstat(filepath.Join(home, "bin", t.command()))
+		if err != nil || !bin.Mode().IsRegular() || bin.Mode()&0111 == 0 || t.versionAt(home) == "" {
+			return fmt.Errorf("refusing to replace unrecognized directory %s", home)
 		}
+		if err := t.unpack(home, download, true); err != nil {
+			return err
+		}
+	default:
+		if err := t.verify(home); err != nil {
+			return fmt.Errorf("leaving existing directory %s unchanged: %w", home, err)
+		}
+		log.Info("%s already installed at %s", t.Label, home)
 	}
 
+	if mode == Alongside {
+		log.Info("%s installed at %s; login profile unchanged", t.Label, home)
+		return nil
+	}
 	if !exists {
-		if err := writeProfile(profile, content); err != nil {
+		if err := writeProfile(profile, content, replaceProfile); err != nil {
 			return err
 		}
 	}
@@ -144,13 +186,13 @@ func (t Tool) unpack(home string, download func(string, string) error, upgrade b
 	if err := xexec.Run("tar", "--no-same-owner", "-xzf", archive, "-C", stage); err != nil {
 		return err
 	}
-	dir := filepath.Join(stage, filepath.Base(home))
+	dir := filepath.Join(stage, filepath.Base(t.home))
 	if err := t.verify(dir); err != nil {
 		return err
 	}
 	if upgrade {
 		// Preserve the old tree outside stage, including on a failed rollback.
-		backup := home + ".backup-" + strings.TrimPrefix(filepath.Base(stage), ".xsh-go-")
+		backup := home + ".backup-" + strings.TrimPrefix(filepath.Base(stage), ".xsh-"+t.Name+"-")
 		if err := os.Rename(home, backup); err != nil {
 			return err
 		}
@@ -160,7 +202,7 @@ func (t Tool) unpack(home string, download func(string, string) error, upgrade b
 			}
 			return err
 		}
-		log.Info("previous Go installation saved at %s", backup)
+		log.Info("previous %s installation saved at %s", t.Name, backup)
 		return nil
 	}
 	return os.Rename(dir, home)
@@ -171,7 +213,7 @@ func hasJava(root string) bool {
 	if _, err := exec.LookPath("java"); err == nil {
 		return true
 	}
-	for _, home := range []string{os.Getenv("JAVA_HOME"), filepath.Join(root, Java.home)} {
+	for _, home := range []string{os.Getenv("JAVA_HOME"), filepath.Join(root, Java.home), filepath.Join(root, Java.parallelHome())} {
 		if home != "" {
 			if _, err := exec.LookPath(filepath.Join(home, "bin/java")); err == nil {
 				return true
@@ -186,7 +228,7 @@ func (t Tool) verify(dir string) error {
 	var files []string
 	switch t.Name {
 	case Maven.Name:
-		files = []string{"bin/mvn", "lib/maven-core-3.9.16.jar"}
+		files = []string{"bin/mvn", "lib/maven-core-" + MavenVersion + ".jar"}
 	case Java.Name:
 		files = []string{"bin/java", "bin/javac", "jre/lib/amd64/server/libjvm.so", "release"}
 	case Go.Name:
@@ -207,28 +249,11 @@ func (t Tool) verify(dir string) error {
 			return fmt.Errorf("unsafe ownership or permissions on %s; check before adding to the system profile", path)
 		}
 	}
-	if t.Name == Go.Name {
-		data, err := os.ReadFile(filepath.Join(dir, "VERSION"))
-		if err != nil {
-			return err
-		}
-		got, _, _ := strings.Cut(string(data), "\n")
-		want := "go" + GoVersion
-		if version.IsValid(got) && version.Compare(got, want) < 0 {
-			return fmt.Errorf("%w: %s", errOlderGo, got)
-		}
-		if got != want {
-			return fmt.Errorf("expected %s in %s, got %q", want, dir, got)
-		}
+	if t.Name == Go.Name && t.versionAt(dir) != "go"+GoVersion {
+		return fmt.Errorf("expected Go %s in %s", GoVersion, dir)
 	}
-	if t.Name == Java.Name {
-		release, err := os.ReadFile(filepath.Join(dir, "release"))
-		if err != nil {
-			return err
-		}
-		if !strings.Contains(string(release), `JAVA_VERSION="1.8.0_511"`) {
-			return fmt.Errorf("expected JDK 8u511 in %s", dir)
-		}
+	if t.Name == Java.Name && t.versionAt(dir) != JavaVersion {
+		return fmt.Errorf("expected JDK %s in %s", JavaVersion, dir)
 	}
 	return nil
 }
@@ -250,28 +275,32 @@ esac
 `, variable)
 }
 
-func checkProfile(path, content string) (bool, error) {
+// An explicit switch can only replace an exact copy of xsh's other profile.
+func checkProfile(path, content, previous string) (exists, replace bool, err error) {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	if info.Mode().IsRegular() && info.Size() == int64(len(content)) {
+	if info.Mode().IsRegular() && info.Size() <= int64(max(len(content), len(previous))) {
 		current, err := os.ReadFile(path)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if string(current) == content {
-			return true, nil
+			return true, false, nil
+		}
+		if previous != "" && string(current) == previous {
+			return false, true, nil
 		}
 	}
-	return false, fmt.Errorf("refusing to overwrite different profile %s", path)
+	return false, false, fmt.Errorf("refusing to overwrite different profile %s", path)
 }
 
-// Publish the complete profile without replacing a file created concurrently.
-func writeProfile(path, content string) error {
+// Publish the complete profile, replacing only a known managed profile.
+func writeProfile(path, content string, replace bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -289,6 +318,9 @@ func writeProfile(path, content string) error {
 	}
 	if err != nil {
 		return err
+	}
+	if replace {
+		return os.Rename(f.Name(), path)
 	}
 	return os.Link(f.Name(), path)
 }

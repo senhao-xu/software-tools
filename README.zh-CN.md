@@ -105,20 +105,33 @@ kubelet 目录及 Kubernetes apt 源和 keyring。
 ### `xsh install`
 
 `java`、`maven` 和 `go` 都使用 `.tar.gz` 压缩包，单独或一起安装时均不调用 apt。
-`xsh` 会在解压前校验每个下载文件的 SHA-256。重复安装时会复用已安装的相同版本。
-若关键文件不归 root 所有或允许同组或其他用户写入，安装会停止并保留原目录。
+`xsh` 会在解压前校验每个下载文件的 SHA-256。
 
-| 名称 | 版本与要求 | 安装目录 |
+| 名称 | 版本与要求 | 默认安装目录 |
 |---|---|---|
 | `java` | 从 [senhao-xu/software-tools](https://github.com/senhao-xu/software-tools/releases/tag/jdk-linux) 下载 Oracle JDK 8u511（仅支持 linux/amd64） | `/usr/lib/java/jdk1.8.0_511` |
 | `maven` | Apache Maven 3.9.16（需要 Java 8 或更高版本） | `/opt/apache-maven-3.9.16` |
 | `go` | [Go 1.27.5 官方压缩包](https://go.dev/dl/)（支持 linux/amd64 和 linux/arm64） | `/opt/go` |
 
-**Go** — 如果 `xsh` 在 `/opt/go` 识别到旧版 Go，会先校验新压缩包，
-再将原目录移至 `/opt/go.backup-*` 并安装新版。安装程序不会降级 Go 或覆盖无法识别的目录。
+**已有安装** — `xsh` 检查 `PATH`、`JAVA_HOME`、`GOROOT`、`MAVEN_HOME`、`M2_HOME`、
+常用目录和 dpkg 记录，通过元数据识别版本，不执行检测到的程序。
+版本相同时默认跳过，保留原环境。版本不同或未知时，`xsh` 会在写入任何文件前完成所有选项确认。
 
-Go 配置脚本会在每个用户登录时设置 `GOROOT=/opt/go` 和 `GOPATH=$HOME/go`，
-并将 `$GOROOT/bin` 和 `$GOPATH/bin` 放在 `PATH` 前面。在当前终端执行以下命令即可加载配置并检查版本。
+| 选项 | 操作 |
+|---|---|
+| 1（默认） | 跳过该工具。 |
+| 2 | 并存安装，不写入环境配置脚本。 |
+| 3 | 并存安装，通过 `/etc/profile.d/xsh-*.sh` 设为登录时的默认版本。 |
+| 4 | 取消整批安装，包括 apt 软件包。 |
+
+选项 2 和 3 优先使用默认目录。如果该目录已被占用，Go 使用 `/opt/go-1.27.5`，
+Java 和 Maven 则在各自的默认目录名后加 `-xsh`。
+只有指定 `--force` 并确认默认目录中安装的是所请求的工具，`xsh` 才会替换该目录。
+校验新压缩包后，`xsh` 将原目录移至 `<原目录>.backup-*`，再安装并启用指定版本。
+其他位置的安装和手写的 Shell 配置保持不变。
+
+**Go** — 启用配置脚本后，每个用户登录时，`GOROOT` 指向安装目录，`GOPATH` 设为
+`$HOME/go`，`$GOROOT/bin` 和 `$GOPATH/bin` 排在 `PATH` 前面。可在当前终端加载脚本并检查版本。
 
 ```bash
 . /etc/profile.d/xsh-go.sh
@@ -126,11 +139,11 @@ go version
 ```
 
 **Java 和 Maven** — 如果尚未安装 Java，请执行 `sudo xsh install java maven`。
-单独安装 `maven` 时会使用已有的 Java 运行时。安装这两个工具时，若目标目录版本不符，安装会停止。
+单独安装 `maven` 时会使用已有的 Java 运行时。
 手动解压 JDK 时可使用 `tar --no-same-owner` 避免沿用压缩包中的文件属主。
 
-系统登录时会通过配置脚本设置 `JAVA_HOME`、`MAVEN_HOME` 和 `PATH`。
-要在当前终端立即使用两个工具，执行以下命令。若只安装了一个工具，只需加载对应的脚本。
+启用配置脚本后，登录时会设置 `JAVA_HOME`、`MAVEN_HOME` 和 `PATH`。
+要在当前终端立即生效，只需加载已启用的脚本。
 
 ```bash
 . /etc/profile.d/xsh-java.sh
@@ -149,7 +162,8 @@ mvn -v
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--no-update` | `false` | 跳过开头的 `apt-get update` |
-| `-y`, `--yes` | `false` | 跳过安装确认提示 |
+| `-y`, `--yes` | `false` | 跳过提示，保留已检测到的安装，除非同时指定 `--force` |
+| `--force` | `false` | 即使已检测到对应工具，仍安装并启用指定的压缩包版本。对 apt 软件包无效。 |
 
 ## 常见问题
 
