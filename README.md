@@ -14,8 +14,8 @@ Docker host. No runtime dependencies beyond the standard distribution tools
 - Offline install via validated bundles (`--assets-dir`)
 - `--mirror=cn` switches Kubernetes apt repo and image registry to Aliyun
 - Standalone Docker installer with interactive version choice (`xsh docker`)
-- `xsh install` for apt packages with friendly aliases (`python`, `nodejs`,
-  `java`, `maven`, ...; unknown names pass through verbatim)
+- Install Oracle JDK 8u511, Maven 3.9.16 and Go 1.27.5 from archives with `xsh install`
+- Install apt packages by alias (`python`, `nodejs`) or by package name with `xsh install`
 - Kubernetes uninstall (`xsh k8s uninstall`) with opt-in runtime removal
 - Step-by-step rollback on failure; idempotent re-runs
 
@@ -43,7 +43,9 @@ sudo xsh k8s join --master=192.168.1.10:6443 --token=<token> \
   --discovery-token-ca-cert-hash=sha256:<hash>    # worker join
 sudo xsh docker                 # standalone Docker (interactive version choice)
 sudo xsh docker -y --major=27   # non-interactive, pinned to 27.x
-sudo xsh install python nodejs java maven htop    # apt aliases + passthrough
+sudo xsh install java maven      # archives only (linux/amd64)
+sudo xsh install go              # Go 1.27.5 (linux/amd64 or linux/arm64)
+sudo xsh install python nodejs htop              # apt aliases + passthrough
 sudo xsh k8s uninstall -y --remove-runtime=none   # uninstall Kubernetes
 ```
 
@@ -108,11 +110,55 @@ removed when explicitly selected.
 
 ### `xsh install`
 
-Expands aliases to their Debian package set (`python` -> `python3
-python3-pip python-is-python3`; `nodejs` -> NodeSource 22.x repo + nodejs;
-`java` -> Adoptium repo + Temurin 21 JDK; `maven` -> maven), merges them into
-one `apt-get install -y`, and runs repo-setup hooks first when needed. After
-any hook ran, the apt index is refreshed once so new sources are visible.
+`java`, `maven` and `go` install from `.tar.gz` archives, individually or together,
+without invoking apt. `xsh` checks each download against its SHA-256 digest
+before extracting it. Repeated installs reuse matching installations.
+If key files are not root-owned or are writable by group or others, the
+installer stops and leaves the directory intact.
+
+| Name | Version and requirements | Install directory |
+|---|---|---|
+| `java` | Oracle JDK 8u511 from [senhao-xu/software-tools](https://github.com/senhao-xu/software-tools/releases/tag/jdk-linux) (linux/amd64 only) | `/usr/lib/java/jdk1.8.0_511` |
+| `maven` | Apache Maven 3.9.16 (requires Java 8 or later) | `/opt/apache-maven-3.9.16` |
+| `go` | [Official Go 1.27.5 archive](https://go.dev/dl/) (linux/amd64 and linux/arm64) | `/opt/go` |
+
+**Go** — If `xsh` recognizes an older Go installation at `/opt/go`, it verifies
+the new archive before moving the existing directory to `/opt/go.backup-*`
+and installing the new version. It refuses to downgrade Go or overwrite
+unrecognized directories.
+
+At login, the Go profile sets `GOROOT=/opt/go` and `GOPATH=$HOME/go` for each
+user and prepends `$GOROOT/bin` and `$GOPATH/bin` to `PATH`. To activate Go in
+the current shell and check the version, run the following commands.
+
+```bash
+. /etc/profile.d/xsh-go.sh
+go version
+```
+
+**Java and Maven** — If Java is missing, run `sudo xsh install java maven`.
+Installing `maven` alone uses an existing Java runtime. For either tool,
+`xsh` stops if the install directory contains a different version. When
+extracting the JDK manually, use `tar --no-same-owner` to ignore archived owners.
+
+The system profile scripts set `JAVA_HOME`, `MAVEN_HOME` and `PATH` at login.
+To use both tools in the current shell, run the following commands. If you
+installed just one tool, load only its script.
+
+```bash
+. /etc/profile.d/xsh-java.sh
+. /etc/profile.d/xsh-maven.sh
+java -version
+mvn -v
+```
+
+If a different version appears after login, check `~/.bashrc` for settings
+that override the system profiles.
+
+You can mix archives and apt packages, e.g. `sudo xsh install java maven go htop`
+uses apt only for `htop`. `python` expands to `python3 python3-pip python-is-python3`.
+`nodejs` configures the NodeSource 24.x repository and refreshes the apt index.
+Other package names pass through unchanged to the combined `apt-get install -y` command.
 
 | Flag           | Default | Description                            |
 |----------------|---------|----------------------------------------|

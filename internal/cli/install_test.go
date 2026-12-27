@@ -1,16 +1,18 @@
 package cli
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
 
-func TestResolveInstallPackages(t *testing.T) {
+func TestResolveInstallPlan(t *testing.T) {
 	tests := []struct {
-		name    string
-		args    []string
-		want    []string
-		wantErr bool
+		name     string
+		args     []string
+		want     []string
+		archives []string
+		wantErr  bool
 	}{
 		{
 			name: "alias expansion",
@@ -23,19 +25,30 @@ func TestResolveInstallPackages(t *testing.T) {
 			want: []string{"nodejs"},
 		},
 		{
-			name: "java alias maps to temurin-21-jdk",
-			args: []string{"java"},
-			want: []string{"temurin-21-jdk"},
+			name:     "go uses an archive without apt",
+			args:     []string{"go", "go"},
+			archives: []string{"go"},
 		},
 		{
-			name: "maven alias maps to maven package",
-			args: []string{"maven"},
-			want: []string{"maven"},
+			name:     "java uses an archive",
+			args:     []string{"java"},
+			archives: []string{"java"},
 		},
 		{
-			name: "java and maven merge into one list",
-			args: []string{"java", "maven"},
-			want: []string{"temurin-21-jdk", "maven"},
+			name:     "maven uses an archive",
+			args:     []string{"maven"},
+			archives: []string{"maven"},
+		},
+		{
+			name:     "install java before maven and skip apt",
+			args:     []string{"maven", "java", "maven"},
+			archives: []string{"java", "maven"},
+		},
+		{
+			name:     "only non-archive targets reach apt",
+			args:     []string{"go", "java", "htop", "maven", "nodejs", "java"},
+			archives: []string{"java", "maven", "go"},
+			want:     []string{"htop", "nodejs"},
 		},
 		{
 			name: "nodejs with passthrough merges into one list",
@@ -76,22 +89,30 @@ func TestResolveInstallPackages(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := resolveInstallPackages(tt.args)
+			plan, err := resolveInstallPlan(tt.args)
+			got := plan.packages
 			if tt.wantErr {
 				if err == nil {
-					t.Fatalf("resolveInstallPackages(%v) = %v, want error", tt.args, got)
+					t.Fatalf("resolveInstallPlan(%v) = %v, want error", tt.args, got)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("resolveInstallPackages(%v) error: %v", tt.args, err)
+				t.Fatalf("resolveInstallPlan(%v) error: %v", tt.args, err)
+			}
+			var names []string
+			for _, tool := range plan.archives {
+				names = append(names, tool.Name)
+			}
+			if !slices.Equal(names, tt.archives) {
+				t.Fatalf("archives = %v, want %v", names, tt.archives)
 			}
 			if len(got) != len(tt.want) {
-				t.Fatalf("resolveInstallPackages(%v) = %v, want %v", tt.args, got, tt.want)
+				t.Fatalf("resolveInstallPlan(%v) = %v, want %v", tt.args, got, tt.want)
 			}
 			for i := range got {
 				if got[i] != tt.want[i] {
-					t.Fatalf("resolveInstallPackages(%v) = %v, want %v", tt.args, got, tt.want)
+					t.Fatalf("resolveInstallPlan(%v) = %v, want %v", tt.args, got, tt.want)
 				}
 			}
 		})
@@ -99,6 +120,8 @@ func TestResolveInstallPackages(t *testing.T) {
 }
 
 func TestCollectInstallPreHooks(t *testing.T) {
+	const nodeSetup = "set -o pipefail && curl -fsSL https://deb.nodesource.com/setup_24.x | bash -"
+
 	tests := []struct {
 		name string
 		args []string
@@ -107,12 +130,12 @@ func TestCollectInstallPreHooks(t *testing.T) {
 		{
 			name: "nodejs has the NodeSource setup hook",
 			args: []string{"nodejs"},
-			want: []string{"curl -fsSL https://deb.nodesource.com/setup_22.x | bash -"},
+			want: []string{nodeSetup},
 		},
 		{
 			name: "hook runs once even with duplicate args",
 			args: []string{"nodejs", "nodejs"},
-			want: []string{"curl -fsSL https://deb.nodesource.com/setup_22.x | bash -"},
+			want: []string{nodeSetup},
 		},
 		{
 			name: "hookless names return no hooks",
@@ -122,26 +145,20 @@ func TestCollectInstallPreHooks(t *testing.T) {
 		{
 			name: "mixed args keep only names with hooks",
 			args: []string{"htop", "nodejs"},
-			want: []string{"curl -fsSL https://deb.nodesource.com/setup_22.x | bash -"},
+			want: []string{nodeSetup},
 		},
 		{
-			name: "java has the Adoptium repo setup hook",
-			args: []string{"java"},
-			want: []string{installPreHooks["java"]},
+			name: "archives have no apt hooks",
+			args: []string{"java", "maven", "java", "go"},
 		},
 		{
-			name: "java and nodejs hooks both collected in order",
-			args: []string{"java", "nodejs"},
-			want: []string{installPreHooks["java"], installPreHooks["nodejs"]},
-		},
-		{
-			name: "java hook runs once even with duplicate args",
-			args: []string{"java", "maven", "java"},
-			want: []string{installPreHooks["java"]},
+			name: "mixed installs use only the nodejs hook",
+			args: []string{"java", "nodejs", "maven"},
+			want: []string{nodeSetup},
 		},
 		{
 			name: "hookless names including maven return no hooks",
-			args: []string{"python", "maven", "htop"},
+			args: []string{"python", "java", "maven", "htop"},
 			want: nil,
 		},
 	}
@@ -165,10 +182,10 @@ func TestNeedsPostHookUpdate(t *testing.T) {
 	if !needsPostHookUpdate([]string{"some hook"}) {
 		t.Fatal("needsPostHookUpdate with one hook = false, want true")
 	}
-	if !needsPostHookUpdate(collectInstallPreHooks([]string{"java"})) {
-		t.Fatal("needsPostHookUpdate for java = false, want true (Adoptium sources must be indexed)")
+	if !needsPostHookUpdate(collectInstallPreHooks([]string{"nodejs"})) {
+		t.Fatal("needsPostHookUpdate for nodejs = false, want true")
 	}
-	if needsPostHookUpdate(collectInstallPreHooks([]string{"python", "maven", "htop"})) {
+	if needsPostHookUpdate(collectInstallPreHooks([]string{"python", "java", "maven", "htop"})) {
 		t.Fatal("needsPostHookUpdate with no hooks = true, want false")
 	}
 	if needsPostHookUpdate(nil) {
@@ -178,13 +195,13 @@ func TestNeedsPostHookUpdate(t *testing.T) {
 
 func TestInstallReservedNamesIncludeHint(t *testing.T) {
 	for _, name := range []string{"docker", "k8s"} {
-		_, err := resolveInstallPackages([]string{name})
+		_, err := resolveInstallPlan([]string{name})
 		if err == nil {
-			t.Fatalf("resolveInstallPackages(%q) should error", name)
+			t.Fatalf("resolveInstallPlan(%q) should error", name)
 		}
 		want := "xsh " + name
 		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("resolveInstallPackages(%q) error %q should hint at %q", name, err.Error(), want)
+			t.Fatalf("resolveInstallPlan(%q) error %q should hint at %q", name, err.Error(), want)
 		}
 	}
 }

@@ -11,7 +11,8 @@
 - 在线安装，或通过 `--assets-dir` 使用校验过的离线资源包
 - `--mirror=cn` 将 Kubernetes apt 源与镜像仓库切换到国内镜像
 - 独立 Docker 安装，支持交互选择版本：`xsh docker`
-- 通过别名安装常用 apt 软件包：`xsh install`（`python`、`nodejs`、`java`、`maven` 等，未知名称原样透传）
+- 使用 `xsh install` 从压缩包安装 Oracle JDK 8u511、Maven 3.9.16 和 Go 1.27.5
+- 使用 `xsh install` 按别名（`python`、`nodejs`）或包名安装 apt 软件包
 - 卸载 Kubernetes 并可选卸载运行时：`xsh k8s uninstall`
 - 各步骤尽量幂等；失败时按步骤 best-effort 回滚
 
@@ -39,7 +40,9 @@ sudo xsh k8s join --master=192.168.1.10:6443 --token=<token> \
   --discovery-token-ca-cert-hash=sha256:<hash>    # Worker 加入
 sudo xsh docker                 # 独立 Docker（交互选版本）
 sudo xsh docker -y --major=27   # 非交互，固定 27.x
-sudo xsh install python nodejs java maven htop    # apt 别名 + 透传
+sudo xsh install java maven      # 仅使用压缩包（linux/amd64）
+sudo xsh install go              # Go 1.27.5（linux/amd64 或 linux/arm64）
+sudo xsh install python nodejs htop              # apt 别名 + 透传
 sudo xsh k8s uninstall -y --remove-runtime=none   # 卸载 Kubernetes
 ```
 
@@ -101,11 +104,47 @@ kubelet 目录及 Kubernetes apt 源和 keyring。
 
 ### `xsh install`
 
-别名展开为对应的 Debian 包组（`python` -> `python3 python3-pip
-python-is-python3`；`nodejs` -> 先配 NodeSource 22.x 源；`java` -> 先配
-Adoptium 源并安装 Temurin 21 JDK；`maven` -> maven），合并为一次
-`apt-get install -y`，需要时先执行配源钩子；执行过钩子后会再刷新一次
-apt 索引使新源生效。
+`java`、`maven` 和 `go` 都使用 `.tar.gz` 压缩包，单独或一起安装时均不调用 apt。
+`xsh` 会在解压前校验每个下载文件的 SHA-256。重复安装时会复用已安装的相同版本。
+若关键文件不归 root 所有或允许同组或其他用户写入，安装会停止并保留原目录。
+
+| 名称 | 版本与要求 | 安装目录 |
+|---|---|---|
+| `java` | 从 [senhao-xu/software-tools](https://github.com/senhao-xu/software-tools/releases/tag/jdk-linux) 下载 Oracle JDK 8u511（仅支持 linux/amd64） | `/usr/lib/java/jdk1.8.0_511` |
+| `maven` | Apache Maven 3.9.16（需要 Java 8 或更高版本） | `/opt/apache-maven-3.9.16` |
+| `go` | [Go 1.27.5 官方压缩包](https://go.dev/dl/)（支持 linux/amd64 和 linux/arm64） | `/opt/go` |
+
+**Go** — 如果 `xsh` 在 `/opt/go` 识别到旧版 Go，会先校验新压缩包，
+再将原目录移至 `/opt/go.backup-*` 并安装新版。安装程序不会降级 Go 或覆盖无法识别的目录。
+
+Go 配置脚本会在每个用户登录时设置 `GOROOT=/opt/go` 和 `GOPATH=$HOME/go`，
+并将 `$GOROOT/bin` 和 `$GOPATH/bin` 放在 `PATH` 前面。在当前终端执行以下命令即可加载配置并检查版本。
+
+```bash
+. /etc/profile.d/xsh-go.sh
+go version
+```
+
+**Java 和 Maven** — 如果尚未安装 Java，请执行 `sudo xsh install java maven`。
+单独安装 `maven` 时会使用已有的 Java 运行时。安装这两个工具时，若目标目录版本不符，安装会停止。
+手动解压 JDK 时可使用 `tar --no-same-owner` 避免沿用压缩包中的文件属主。
+
+系统登录时会通过配置脚本设置 `JAVA_HOME`、`MAVEN_HOME` 和 `PATH`。
+要在当前终端立即使用两个工具，执行以下命令。若只安装了一个工具，只需加载对应的脚本。
+
+```bash
+. /etc/profile.d/xsh-java.sh
+. /etc/profile.d/xsh-maven.sh
+java -version
+mvn -v
+```
+
+如果重新登录后版本不符，请检查 `~/.bashrc` 中是否有旧的环境变量配置覆盖了系统设置。
+
+可以混装压缩包和 apt 软件包。例如 `sudo xsh install java maven go htop` 只会对 `htop` 使用 apt。
+`python` 展开为 `python3 python3-pip python-is-python3`。
+`nodejs` 会配置 NodeSource 24.x 源并刷新 apt 索引。
+其他包名原样传给 apt，所有 apt 目标包合并为一次 `apt-get install -y`。
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |

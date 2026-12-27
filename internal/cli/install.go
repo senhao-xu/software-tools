@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"xsh/internal/archiveinstall"
 	"xsh/internal/exec"
 	"xsh/internal/log"
 )
@@ -16,9 +18,7 @@ import (
 // expand to. New aliases are one-line additions here.
 var installAliases = map[string][]string{
 	"python": {"python3", "python3-pip", "python-is-python3"},
-	"nodejs": {"nodejs"},         // NodeSource repo, not distro apt; see installPreHooks.
-	"java":   {"temurin-21-jdk"}, // Adoptium repo, not distro apt; see installPreHooks.
-	"maven":  {"maven"},
+	"nodejs": {"nodejs"}, // NodeSource repo, not distro apt; see installPreHooks.
 }
 
 // installPreHooks maps user-facing names to a shell snippet that must run
@@ -26,12 +26,8 @@ var installAliases = map[string][]string{
 // entry install straight from distro apt; new hooks are one-line additions
 // here. Snippets run via `bash -c`, following the aptrepo curl|gpg pattern.
 var installPreHooks = map[string]string{
-	"nodejs": "curl -fsSL https://deb.nodesource.com/setup_22.x | bash -",
-	// Eclipse Temurin JDK via the Adoptium repo: keyring + sources.list.d entry
-	// keyed on the distro codename, same shape as the docker repo setup.
-	// gpg --yes keeps the hook idempotent: without it a re-run would prompt to
-	// overwrite the existing keyring and fail on a non-interactive tty.
-	"java": "mkdir -p /etc/apt/keyrings && curl -fsSL https://packages.adoptium.net/artifactory/api/gpg/key/public | gpg --dearmor --yes -o /etc/apt/keyrings/adoptium.gpg && echo \"deb [signed-by=/etc/apt/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb $(. /etc/os-release && echo $VERSION_CODENAME) main\" > /etc/apt/sources.list.d/adoptium.list",
+	// A failed download must stop apt from installing from a stale NodeSource repo.
+	"nodejs": "set -o pipefail && curl -fsSL https://deb.nodesource.com/setup_24.x | bash -",
 }
 
 // installReserved lists names owned by dedicated subcommands; `xsh install`
@@ -47,36 +43,44 @@ type InstallOptions struct {
 	Yes      bool
 }
 
-// NewInstallCmd builds the `xsh install` command (apt packages via aliases).
+// NewInstallCmd builds the archive and apt installer.
 func NewInstallCmd() *cobra.Command {
 	opts := &InstallOptions{}
 
 	cmd := &cobra.Command{
 		Use:   "install [name...]",
-		Short: "Install apt packages, expanding aliases like 'python' to their Debian package set",
-		Long: `Install apt packages, expanding friendly aliases to their Debian package set.
+		Short: "Install Go, Java and Maven archives or apt packages",
+		Long: `Install Go, Java and Maven from verified tar.gz archives without apt.
+Other packages are installed with apt.
 
 Aliases:
+  go     -> Go ` + archiveinstall.GoVersion + ` (linux/amd64 and linux/arm64)
   python -> python3, python3-pip, python-is-python3
-  nodejs -> nodejs (via the NodeSource repo)
-  java   -> temurin-21-jdk (via the Adoptium repo)
-  maven  -> maven
+  nodejs -> nodejs (via the NodeSource 24.x repo)
+  java   -> Oracle JDK 8u511 (linux/amd64)
+  maven  -> Apache Maven 3.9.16 (requires Java 8+, or install java together)
 
 Unknown names pass through verbatim to apt-get install. Reserved names are
 handled by their own subcommands: "docker" by "xsh docker" and "k8s" by
 "xsh k8s"; run those instead.`,
-		Example: `  xsh install python nodejs
+		Example: `  xsh install go
+  xsh install python nodejs
   xsh install -y java maven`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			pkgs, err := resolveInstallPackages(args)
+			plan, err := resolveInstallPlan(args)
 			if err != nil {
 				return err
 			}
-			log.Info("install: resolved packages: %s", strings.Join(pkgs, " "))
+			var labels []string
+			for _, tool := range plan.archives {
+				labels = append(labels, tool.Label)
+			}
+			labels = append(labels, plan.packages...)
+			log.Info("install: resolved packages: %s", strings.Join(labels, ", "))
 
 			if !opts.Yes {
-				cont, err := confirmInstall(pkgs)
+				cont, err := confirmInstall(labels)
 				if err != nil {
 					return err
 				}
@@ -86,6 +90,16 @@ handled by their own subcommands: "docker" by "xsh docker" and "k8s" by
 				}
 			}
 
+			for _, tool := range plan.archives {
+				if err := tool.Install(); err != nil {
+					return fmt.Errorf("install %s: %w", tool.Name, err)
+				}
+			}
+			if len(plan.packages) == 0 {
+				return nil
+			}
+
+			pkgs := plan.packages
 			// Flow: initial apt-get update -> ensure hook deps (if hooks) ->
 			// run hooks -> post-hook update (if hooks) -> install.
 			if !opts.NoUpdate {
@@ -99,8 +113,7 @@ handled by their own subcommands: "docker" by "xsh docker" and "k8s" by
 			// Hooks shell out to curl/gpg, which a fresh minimal Debian/Ubuntu
 			// host may not have; install them first (mirrors aptrepo's
 			// installRepoDeps). Skipped for hookless installs so `xsh install
-			// python` pays no extra cost. lsb-release is not needed: the java
-			// hook reads the codename from /etc/os-release.
+			// python` pays no extra cost.
 			if len(hooks) > 0 {
 				if err := ensureInstallHooksDeps(); err != nil {
 					return err
@@ -138,15 +151,25 @@ handled by their own subcommands: "docker" by "xsh docker" and "k8s" by
 	return cmd
 }
 
-// resolveInstallPackages maps each user-supplied name through installAliases
-// (unknown names pass through verbatim) and merges the result into a single
-// deduplicated list that preserves first-seen order.
-func resolveInstallPackages(args []string) ([]string, error) {
+type installPlan struct {
+	archives []archiveinstall.Tool
+	packages []string
+}
+
+// Resolve every argument before making changes. Java must precede Maven even
+// when the request lists Maven first.
+func resolveInstallPlan(args []string) (installPlan, error) {
+	var plan installPlan
 	seen := make(map[string]bool)
-	var pkgs []string
+	for _, tool := range []archiveinstall.Tool{archiveinstall.Java, archiveinstall.Maven, archiveinstall.Go} {
+		if slices.Contains(args, tool.Name) {
+			plan.archives = append(plan.archives, tool)
+			seen[tool.Name] = true
+		}
+	}
 	for _, arg := range args {
 		if hint, reserved := installReserved[arg]; reserved {
-			return nil, fmt.Errorf("%q is handled by %q; run that command instead", arg, hint)
+			return installPlan{}, fmt.Errorf("%q is handled by %q; run that command instead", arg, hint)
 		}
 		names, ok := installAliases[arg]
 		if !ok {
@@ -155,17 +178,17 @@ func resolveInstallPackages(args []string) ([]string, error) {
 		for _, name := range names {
 			if !seen[name] {
 				seen[name] = true
-				pkgs = append(pkgs, name)
+				plan.packages = append(plan.packages, name)
 			}
 		}
 	}
-	return pkgs, nil
+	return plan, nil
 }
 
 // collectInstallPreHooks returns the pre-install snippets (in first-seen
 // order, deduplicated) for those user-supplied names that have one. Reserved
 // and unknown names have no hooks; reserved names are rejected earlier by
-// resolveInstallPackages.
+// resolveInstallPlan.
 func collectInstallPreHooks(args []string) []string {
 	seen := make(map[string]bool)
 	var hooks []string
@@ -181,7 +204,7 @@ func collectInstallPreHooks(args []string) []string {
 }
 
 // needsPostHookUpdate reports whether an `apt-get update` must run after the
-// pre-install hooks: any hook may have added apt sources (e.g. Adoptium), and
+// pre-install hooks: any hook may have added apt sources (e.g. NodeSource), and
 // without a refresh `apt-get install` would not see the new packages. This is
 // independent of the --no-update flag, which only governs the initial update.
 func needsPostHookUpdate(hooks []string) bool {
@@ -193,8 +216,6 @@ func needsPostHookUpdate(hooks []string) bool {
 // installRepoDeps: runs `apt-get update` first so the install can resolve
 // from a stale cache; that update may legitimately fail on hosts whose
 // existing sources are broken (e.g. EOL distro) and is downgraded to a WARN.
-// lsb-release is not needed here: the java hook reads the codename from
-// /etc/os-release, not lsb_release.
 func ensureInstallHooksDeps() error {
 	log.Info("install: ensuring hook helper packages: ca-certificates, curl, gnupg")
 	if err := exec.Run("apt-get", "update"); err != nil {
